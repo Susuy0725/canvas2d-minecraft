@@ -1,0 +1,1361 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Canvas 3D 方塊世界</title>
+    <!-- <script src="https://cdn.tailwindcss.com"></script>-->
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            padding: 0;
+        }
+
+        #cubeCanvas {
+            /* 天空藍背景 */
+            background-color: #87CEEB;
+            border: 1px solid #ccc;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            border: none;
+        }
+
+        #cubeCanvas:focus {
+            outline: none;
+        }
+
+        .zindex1 {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            z-index: 1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+
+        .message-box {
+            background-color: #e0f2fe;
+            color: #0369a1;
+            padding: 12px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            width: 100%;
+            max-width: 600px;
+            text-align: center;
+        }
+
+        .title {
+            font-size: 1.875rem;
+            /* text-3xl */
+            font-weight: 700;
+            /* font-bold */
+            margin-bottom: 1.5rem;
+            /* mb-6 */
+            color: #1f2937;
+            /* text-gray-800 */
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="canvas-container">
+        <!-- 增加 tabindex="0" 讓 canvas 可以接收鍵盤焦點 -->
+        <canvas id="cubeCanvas" tabindex="0"></canvas>
+        <div class="zindex1">
+            <h1 class="title">
+                Canvas 3D 方塊世界
+            </h1>
+            <div id="message-box" class="message-box">
+                <b>控制：</b> <b>WASD</b> 移動 | <b>Space</b> 上升 | <b>Shift</b> 下降 | 拖曳<b>滑鼠</b>環視
+            </div>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            const canvas = document.getElementById('cubeCanvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            const W = canvas.width;
+            const H = canvas.height;
+
+            ctx.imageSmoothingEnabled = false; // 關閉影像平滑化以保留像素風格
+
+            // --- 攝影機與投影 ---
+            const projectionDist = W / 2;
+            // 攝影機初始位置（調整到方塊平臺上方）
+            let cameraX = 0;
+            let cameraY = 500; // Y 軸負值向下
+            let cameraZ = -1500;
+            let rotationX = -0.4; // 稍微向下看
+            let rotationY = Math.PI;
+
+            // --- 控制 ---
+            let isDragging = false;
+            const ROTATION_SENSITIVITY = 0.001;
+            const keysPressed = {};
+            const moveSpeed = 15;
+            const strafeSpeed = 12;
+            const verticalSpeed = 10;
+            canvas.addEventListener('mousedown', (e) => {
+                // (保留焦點鍵盤輸入) 但不要直接以拖曳控制視角，改用 Pointer Lock
+                canvas.focus();
+            });
+            // Pointer lock flag
+            let isPointerLocked = false;
+            document.addEventListener('pointerlockchange', () => {
+                isPointerLocked = document.pointerLockElement === canvas;
+                // 當解除 pointer lock 時，確保不再處於拖曳狀態
+                if (!isPointerLocked) {
+                    isDragging = false;
+                }
+            });
+
+
+            // 拾取與互動
+            let mouseX = 0;
+            let mouseY = 0;
+            let hoveredCubeKey = null;
+            let currentMView = null; // 最近一幀的視圖矩陣，供拾取使用
+
+            // --- 圖片紋理 (每個方塊一個 16x48 的圖集) ---
+            // 支援多方塊：每個方塊有自己的 atlas (top/side/bottom)
+            const BLOCK_TYPES = [
+                { id: 0, name: 'stone', file: 'stone.png' },
+                { id: 1, name: 'dirt', file: 'dirt.png' },
+                { id: 2, name: 'planks', file: 'planks.png' }
+                // 如需新增方塊，在此加入 { id, name, file }
+            ];
+            const textureBlocksPath = 'textures/blocks/';
+            const textureAtlases = [];
+            let imagesLoadedCount = 0;
+            let imageLoaded = false;
+            // 載入所有方塊的 atlas 圖
+            for (let i = 0; i < BLOCK_TYPES.length; i++) {
+                const img = new Image();
+                img.src = textureBlocksPath + BLOCK_TYPES[i].file;
+                img.onload = () => {
+                    imagesLoadedCount++;
+                    if (imagesLoadedCount === BLOCK_TYPES.length) {
+                        imageLoaded = true;
+                        draw();
+                    }
+                };
+                textureAtlases.push(img);
+            }
+            // 除錯選項
+            let textureVFlip = false; // 如果材質垂直方向顛倒，可切換
+            let debugShowEdges = false; // 顯示面邊界供除錯
+
+            // 光照設定：環境光與方向光
+            const ambientLight = 0.45; // 總是能看到的最小亮度
+            const dirLightVec = normalize([0.6, 1, 0]); // 光線方向（世界座標）
+            const dirLightIntensity = 0.66; // 方向光強度
+
+            // 局部環境遮蔽（AO）參數
+            const AO_STRENGTH = 0.4; // how dark the occlusion can get (0..1)
+
+            // 每個臉的世界法線（方塊不旋轉時為固定值）
+            const faceNormals = [
+                [0, 0, 1],  // front
+                [0, 0, -1], // back
+                [1, 0, 0],  // right
+                [-1, 0, 0], // left
+                [0, 1, 0],  // top
+                [0, -1, 0]  // bottom
+            ];
+
+            function isOccupiedPos(x, y, z) {
+                return occupiedPositions.has(`${x},${y},${z}`);
+            }
+
+            function getVertexAO(cube, vertexIdx) {
+                // cube.x/y/z are world coords at cube center; vertices are at +/- size
+                const v = cubeVerticesTemplate[vertexIdx];
+                const sx = v[0] < 0 ? -1 : 1;
+                const sy = v[1] < 0 ? -1 : 1;
+                const sz = v[2] < 0 ? -1 : 1;
+                const bx = cube.x;
+                const by = cube.y;
+                const bz = cube.z;
+
+                // neighbors in grid units (blockSize offsets)
+                const sideX = isOccupiedPos(bx + sx * blockSize, by, bz) ? 1 : 0;
+                const sideY = isOccupiedPos(bx, by + sy * blockSize, bz) ? 1 : 0;
+                const sideZ = isOccupiedPos(bx, by, bz + sz * blockSize) ? 1 : 0;
+                const corner = isOccupiedPos(bx + sx * blockSize, by + sy * blockSize, bz + sz * blockSize) ? 1 : 0;
+
+                // combine into occlusion 0..1 (weights tuned for pleasant look)
+                const occlusion = Math.min(1, (sideX + sideY + sideZ) * 0.22 + corner * 0.34);
+                return occlusion;
+            }
+
+            // 方塊世界（使用 chunk-based 動態生成）
+            const cubes = [];
+            const blockSize = 200; // 每個方塊的大小
+
+            // Chunk 設定（以方塊為單位）
+            const CHUNK_SIZE = 11; // 每個 chunk 包含 CHUNK_SIZE x CHUNK_SIZE 方塊
+            const CHUNK_RADIUS = 1; // 檢索範圍（以 chunk 為單位）
+
+            // 已載入 chunk map -> key = `${cx},${cz}`
+            const loadedChunks = new Map();
+            // chunk -> array of cubes indices (在 cubes 陣列中的項目)
+            const chunkToCubes = new Map();
+
+            // 建立快速查詢集合，用於剔除相鄰方塊的內部面
+            const occupiedPositions = new Set();
+            for (const c of cubes) {
+                occupiedPositions.add(`${c.x},${c.y},${c.z}`);
+            }
+
+            // ---------- Chunk 生成與管理 ----------
+            function chunkKey(cx, cz) { return `${cx},${cz}`; }
+            function worldToChunkCoord(coord) {
+                // coord 是世界座標（以單位像素），先轉成格位再除以 CHUNK_SIZE
+                const grid = Math.round(coord / blockSize);
+                // chunk coord
+                return Math.floor(grid / CHUNK_SIZE);
+            }
+
+            // 世界種子（可由使用者設定以重現地形）
+            let worldSeed = 1337;
+
+            // 平滑的 2D value-noise + fBm 實作（輸出 0..1），使用 worldSeed
+            function pseudoRandom(ix, iz) {
+                // 32-bit-like hash to deterministic float
+                const n = ix * 374761393 + iz * 668265263 + worldSeed * 3749;
+                const s = Math.sin(n) * 43758.5453123;
+                return s - Math.floor(s);
+            }
+
+            function lerp(a, b, t) { return a + (b - a) * t; }
+            function fade(t) { return t * t * (3 - 2 * t); } // smoothstep
+
+            function smoothValueNoise(x, y) {
+                const xi = Math.floor(x);
+                const yi = Math.floor(y);
+                const xf = x - xi;
+                const yf = y - yi;
+
+                const v00 = pseudoRandom(xi, yi);
+                const v10 = pseudoRandom(xi + 1, yi);
+                const v01 = pseudoRandom(xi, yi + 1);
+                const v11 = pseudoRandom(xi + 1, yi + 1);
+
+                const u = fade(xf);
+                const v = fade(yf);
+
+                const ix0 = lerp(v00, v10, u);
+                const ix1 = lerp(v01, v11, u);
+                return lerp(ix0, ix1, v);
+            }
+
+            function seededNoise(ix, iz) {
+                // Use fractional Brownian motion to produce smoother terrain
+                const x = ix * 0.1; // scale down grid coords to increase correlation
+                const y = iz * 0.1;
+                let amplitude = 1.0;
+                let frequency = 1.0;
+                let sum = 0.0;
+                let max = 0.0;
+                const octaves = 3;
+                const persistence = 0.5;
+                for (let o = 0; o < octaves; o++) {
+                    sum += smoothValueNoise(x * frequency, y * frequency) * amplitude;
+                    max += amplitude;
+                    amplitude *= persistence;
+                    frequency *= 2.0;
+                }
+                return sum / max; // normalized 0..1
+            }
+
+            function generateChunk(cx, cz) {
+                function addCubeAtLocal(x, y, z, chunk, type = 0) {
+                    const key = `${x},${y},${z}`;
+                    if (occupiedPositions.has(key)) return false;
+                    const newCube = { x: x, y: y, z: z, scale: 1, id: type };
+                    const idx = cubes.push(newCube) - 1;
+                    chunk.push(idx);
+                    occupiedPositions.add(key);
+                    return true;
+                }
+
+                const key = chunkKey(cx, cz);
+                if (loadedChunks.has(key)) return;
+                const cubesInChunk = [];
+                const baseGridX = cx * CHUNK_SIZE;
+                const baseGridZ = cz * CHUNK_SIZE;
+                const BaseFillTimes = 10;
+                for (let gx = 0; gx < CHUNK_SIZE; gx++) {
+                    for (let gz = 0; gz < CHUNK_SIZE; gz++) {
+                        const gridX = baseGridX + gx;
+                        const gridZ = baseGridZ + gz;
+                        // world coordinates
+                        const wx = gridX * blockSize;
+                        const wz = gridZ * blockSize;
+                        // 決定是否生成方塊（使用 seededNoise）
+                        const n = seededNoise(gridX, gridZ);
+                        if (n > 0.25) {
+                            // 產生高度 0 到 2 層
+                            const h = Math.floor(n * 4) - 1; // -1..1 -> adjust to 0..2
+                            const height = Math.max(0, h);
+                            for (let yLevel = 0; yLevel <= height; yLevel++) {
+                                // choose type by noise (simple)
+                                const type = n > 0.6 ? 0 : 1; // 0: stone, 1: dirt
+                                addCubeAtLocal(wx, yLevel * blockSize, wz, cubesInChunk, type);
+                            }
+                        }
+                        // solid fill below
+                        for (let fillY = -1; fillY >= -BaseFillTimes; fillY--) {
+                            // underground fill uses type 0 (stone)
+                            addCubeAtLocal(wx, fillY * blockSize, wz, cubesInChunk, 0);
+                        }
+                    }
+                }
+                loadedChunks.set(key, { cx, cz });
+                chunkToCubes.set(key, cubesInChunk);
+            }
+
+            function unloadChunk(cx, cz) {
+                const key = chunkKey(cx, cz);
+                if (!loadedChunks.has(key)) return;
+                const idxs = chunkToCubes.get(key) || [];
+                // remove cubes by marking null (to avoid reindexing cost)
+                for (const idx of idxs) {
+                    const c = cubes[idx];
+                    if (c) occupiedPositions.delete(`${c.x},${c.y},${c.z}`);
+                    cubes[idx] = null;
+                }
+                loadedChunks.delete(key);
+                chunkToCubes.delete(key);
+            }
+
+            function ensureChunksAroundCamera() {
+                const camCX = worldToChunkCoord(cameraX);
+                const camCZ = worldToChunkCoord(cameraZ);
+                // load required chunks
+                for (let dx = -CHUNK_RADIUS; dx <= CHUNK_RADIUS; dx++) {
+                    for (let dz = -CHUNK_RADIUS; dz <= CHUNK_RADIUS; dz++) {
+                        generateChunk(camCX + dx, camCZ + dz);
+                    }
+                }
+                // unload far chunks
+                for (const key of Array.from(loadedChunks.keys())) {
+                    const [cx, cz] = key.split(',').map(Number);
+                    if (Math.abs(cx - camCX) > CHUNK_RADIUS || Math.abs(cz - camCZ) > CHUNK_RADIUS) {
+                        unloadChunk(cx, cz);
+                    }
+                }
+            }
+
+            // 增加/管理方塊的工具
+            // 現在接受可選的 type (id) 與 source，預設為玩家放置的方塊
+            function addCubeAt(x, y, z, type = 0, state = 0, source = 'player') {
+                const key = `${x},${y},${z}`;
+                if (occupiedPositions.has(key)) return false;
+                const newCube = { x: x, y: y, z: z, scale: 1, id: type, state: state, source: source };
+                const idx = cubes.push(newCube) - 1;
+                // 玩家放置的方塊不會自動加入 chunkToCubes；生成時的 addCubeAtLocal 會負責將索引放入對應 chunk
+                occupiedPositions.add(key);
+                return true;
+            }
+
+            function getBounds() {
+                if (cubes.length === 0) return { minX: 0, maxX: 0, minZ: 0, maxZ: 0 };
+                let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+                for (const c of cubes) {
+                    minX = Math.min(minX, c.x);
+                    maxX = Math.max(maxX, c.x);
+                    minZ = Math.min(minZ, c.z);
+                    maxZ = Math.max(maxZ, c.z);
+                }
+                return { minX, maxX, minZ, maxZ };
+            }
+
+            // 在目前範圍外增加一層方塊（外圈）
+            function addOuterRing() {
+                const b = getBounds();
+                const startX = b.minX - blockSize;
+                const endX = b.maxX + blockSize;
+                const startZ = b.minZ - blockSize;
+                const endZ = b.maxZ + blockSize;
+
+                // 上邊與下邊
+                for (let x = startX; x <= endX; x += blockSize) {
+                    addCubeAt(x, 0, startZ);
+                    addCubeAt(x, 0, endZ);
+                }
+                // 左右邊（中間區域）
+                for (let z = startZ + blockSize; z <= endZ - blockSize; z += blockSize) {
+                    addCubeAt(startX, 0, z);
+                    addCubeAt(endX, 0, z);
+                }
+                // ensure chunks reflect new cubes
+                ensureChunksAroundCamera();
+            }
+
+            // 隨機增加指定數量的方塊，範圍為目前 bounds 擴展 nBlocks
+            function addRandomCubes(count, nBlocks = 6) {
+                const b = getBounds();
+                const minX = b.minX - nBlocks * blockSize;
+                const maxX = b.maxX + nBlocks * blockSize;
+                const minZ = b.minZ - nBlocks * blockSize;
+                const maxZ = b.maxZ + nBlocks * blockSize;
+                let added = 0;
+                for (let i = 0; i < count && added < count; i++) {
+                    const gx = Math.floor((Math.random() * (maxX - minX + blockSize) + minX) / blockSize) * blockSize;
+                    const gz = Math.floor((Math.random() * (maxZ - minZ + blockSize) + minZ) / blockSize) * blockSize;
+                    if (addCubeAt(gx, 0, gz)) added++;
+                }
+                ensureChunksAroundCamera();
+                return added;
+            }
+
+            function clearAllCubes() {
+                cubes.length = 0;
+                occupiedPositions.clear();
+                loadedChunks.clear();
+                chunkToCubes.clear();
+            }
+
+            function setWorldSeed(s) {
+                const n = parseInt(s, 10);
+                if (Number.isNaN(n)) return false;
+                worldSeed = n;
+                // clear existing world so new chunks generate from seed
+                cubes.length = 0;
+                occupiedPositions.clear();
+                loadedChunks.clear();
+                chunkToCubes.clear();
+                // ensure we immediately regenerate around camera
+                ensureChunksAroundCamera();
+                return true;
+            }
+
+
+            // ===========================================
+            // 1. 數學工具：矩陣運算 (同前)
+            // ===========================================
+
+            function multiplyMatrix4(M1, M2) {
+                const M = [];
+                for (let i = 0; i < 4; i++) {
+                    for (let j = 0; j < 4; j++) {
+                        M[i * 4 + j] =
+                            M1[i * 4 + 0] * M2[0 * 4 + j] +
+                            M1[i * 4 + 1] * M2[1 * 4 + j] +
+                            M1[i * 4 + 2] * M2[2 * 4 + j] +
+                            M1[i * 4 + 3] * M2[3 * 4 + j];
+                    }
+                }
+                return M;
+            }
+
+            function multiplyMatrixVector(M, V) {
+                const x = V[0];
+                const y = V[1];
+                const z = V[2];
+                const w = V[3];
+                return [
+                    M[0] * x + M[1] * y + M[2] * z + M[3] * w,
+                    M[4] * x + M[5] * y + M[6] * z + M[7] * w,
+                    M[8] * x + M[9] * y + M[10] * z + M[11] * w,
+                    M[12] * x + M[13] * y + M[14] * z + M[15] * w
+                ];
+            }
+
+            function getIdentityMatrix() {
+                return [
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    0, 0, 0, 1
+                ];
+            }
+
+            function getRotationXMatrix(angle) {
+                const c = Math.cos(angle);
+                const s = Math.sin(angle);
+                return [
+                    1, 0, 0, 0,
+                    0, c, -s, 0,
+                    0, s, c, 0,
+                    0, 0, 0, 1
+                ];
+            }
+
+            function getRotationYMatrix(angle) {
+                const c = Math.cos(angle);
+                const s = Math.sin(angle);
+                return [
+                    c, 0, s, 0,
+                    0, 1, 0, 0,
+                    -s, 0, c, 0,
+                    0, 0, 0, 1
+                ];
+            }
+
+            function getTranslationMatrix(tx, ty, tz) {
+                const M = getIdentityMatrix();
+                M[3] = tx;
+                M[7] = ty;
+                M[11] = tz;
+                return M;
+            }
+
+            function getScaleMatrix(sx, sy, sz) {
+                return [
+                    sx, 0, 0, 0,
+                    0, sy, 0, 0,
+                    0, 0, sz, 0,
+                    0, 0, 0, 1
+                ];
+            }
+
+            function calculateAffineTransform(srcTri, dstTri) {
+                const [u0, v0] = srcTri[0];
+                const [u1, v1] = srcTri[1];
+                const [u2, v2] = srcTri[2];
+
+                const [x0, y0] = dstTri[0];
+                const [x1, y1] = dstTri[1];
+                const [x2, y2] = dstTri[2];
+
+                const D = u0 * (v1 - v2) + u1 * (v2 - v0) + u2 * (v0 - v1);
+                if (D === 0) return null;
+                const invD = 1 / D;
+                const a = (x0 * (v1 - v2) + x1 * (v2 - v0) + x2 * (v0 - v1)) * invD;
+                const c = (x0 * (u2 - u1) + x1 * (u0 - u2) + x2 * (u1 - u0)) * invD;
+                const e = (x0 * (u1 * v2 - u2 * v1) + x1 * (u2 * v0 - u0 * v2) + x2 * (u0 * v1 - u1 * v0)) * invD;
+                const b = (y0 * (v1 - v2) + y1 * (v2 - v0) + y2 * (v0 - v1)) * invD;
+                const d = (y0 * (u2 - u1) + y1 * (u0 - u2) + y2 * (u1 - u0)) * invD;
+                const f = (y0 * (u1 * v2 - u2 * v1) + y1 * (u2 * v0 - u0 * v2) + y2 * (u0 * v1 - u1 * v0)) * invD;
+
+                return [a, b, c, d, e, f];
+            }
+
+
+            // ===========================================
+            // 2. 3D 幾何體定義 (更新 UV 座標)
+            // ===========================================
+
+            const size = 100;
+            const cubeVerticesTemplate = [
+                [-size, -size, -size, 1], // 0
+                [size, -size, -size, 1], // 1
+                [size, size, -size, 1], // 2
+                [-size, size, -size, 1], // 3
+                [-size, -size, size, 1], // 4
+                [size, -size, size, 1], // 5
+                [size, size, size, 1], // 6
+                [-size, size, size, 1]  // 7
+            ];
+
+            // V 座標範圍
+            const V_TOP_START = 0.0;
+            const V_TOP_END = 1.0;
+            const V_SIDE_START = 0.0;
+            const V_SIDE_END = 1.0;
+            const V_BOTTOM_START = 0.0;
+            const V_BOTTOM_END = 1.0;
+
+            const cubeTriangulatedFaces = [
+                // 前面 (4, 5, 6, 7) - 側面紋理
+                {
+                    tris: [[4, 5, 6], [4, 6, 7]], referenceIdx: 4,
+                    uvs: [
+                        [[0, V_SIDE_START], [1, V_SIDE_START], [1, V_SIDE_END]],
+                        [[0, V_SIDE_START], [1, V_SIDE_END], [0, V_SIDE_END]]
+                    ]
+                },
+
+                // 後面 (1, 0, 3, 2) - 側面紋理
+                {
+                    tris: [[1, 0, 3], [1, 3, 2]], referenceIdx: 1,
+                    uvs: [
+                        [[1, V_SIDE_START], [0, V_SIDE_START], [0, V_SIDE_END]],
+                        [[1, V_SIDE_START], [0, V_SIDE_END], [1, V_SIDE_END]]
+                    ]
+                },
+
+                // 右面 (5, 1, 2, 6) - 側面紋理
+                {
+                    tris: [[5, 1, 2], [5, 2, 6]], referenceIdx: 5,
+                    uvs: [
+                        [[0, V_SIDE_START], [1, V_SIDE_START], [1, V_SIDE_END]],
+                        [[0, V_SIDE_START], [1, V_SIDE_END], [0, V_SIDE_END]]
+                    ]
+                },
+
+                // 左面 (0, 4, 7, 3) - 側面紋理
+                {
+                    tris: [[0, 4, 7], [0, 7, 3]], referenceIdx: 0,
+                    uvs: [
+                        [[1, V_SIDE_START], [0, V_SIDE_START], [0, V_SIDE_END]],
+                        [[1, V_SIDE_START], [0, V_SIDE_END], [1, V_SIDE_END]]
+                    ]
+                },
+
+                // 上面 (7, 6, 2, 3) - 頂部紋理 (草地)
+                {
+                    tris: [[7, 6, 2], [7, 2, 3]], referenceIdx: 7,
+                    uvs: [
+                        [[0, V_TOP_START], [1, V_TOP_START], [1, V_TOP_END]],
+                        [[0, V_TOP_START], [1, V_TOP_END], [0, V_TOP_END]]
+                    ]
+                },
+
+                // 下面 (0, 1, 5, 4) - 底部紋理 (泥土)
+                {
+                    tris: [[0, 1, 5], [0, 5, 4]], referenceIdx: 0,
+                    uvs: [
+                        [[0, V_BOTTOM_START], [1, V_BOTTOM_START], [1, V_BOTTOM_END]],
+                        [[0, V_BOTTOM_START], [1, V_BOTTOM_END], [0, V_BOTTOM_END]]
+                    ]
+                }
+            ];
+
+
+            // ===========================================
+            // 3. 繪製邏輯
+            // ===========================================
+
+            function projectTo2D(v3D) {
+                const [x, y, z] = v3D;
+                const d = projectionDist;
+                if (z >= -0.1) {
+                    return [NaN, NaN, z];
+                }
+                const scaleFactor = -d / z;
+                const screenX = x * scaleFactor + W / 2;
+                const screenY = -y * scaleFactor + H / 2;
+                return [screenX, screenY, z];
+            }
+
+            function drawSingleCube(cube, viewMatrix) {
+
+                const M_translate = getTranslationMatrix(cube.x, cube.y, cube.z);
+                const M_scale = getScaleMatrix(cube.scale, cube.scale, cube.scale);
+                const M_model = multiplyMatrix4(M_translate, M_scale);
+                const M_final = multiplyMatrix4(viewMatrix, M_model);
+
+                const transformedVertices = [];
+                for (const v of cubeVerticesTemplate) {
+                    const transformedV = multiplyMatrixVector(M_final, v);
+                    transformedVertices.push(transformedV);
+                }
+
+                // 預先投影所有頂點以便做 frustum/offscreen culling 與重複使用
+                const projectedVertices = transformedVertices.map(v => projectTo2D([v[0], v[1], v[2]]));
+                // 如果所有頂點都在相機後方（NaN）或整個包圍盒在畫面外，跳過整個方塊
+                const allNaN = projectedVertices.every(p => isNaN(p[0]) || isNaN(p[1]));
+                if (allNaN) return;
+                const margin = 50; // allow some margin to avoid popping
+                let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+                for (const p of projectedVertices) {
+                    if (isNaN(p[0]) || isNaN(p[1])) continue;
+                    minX = Math.min(minX, p[0]);
+                    maxX = Math.max(maxX, p[0]);
+                    minY = Math.min(minY, p[1]);
+                    maxY = Math.max(maxY, p[1]);
+                }
+                if (maxX < -margin || minX > W + margin || maxY < -margin || minY > H + margin) return;
+
+                const projectedFaces = [];
+
+                for (let i = 0; i < cubeTriangulatedFaces.length; i++) {
+                    const face = cubeTriangulatedFaces[i];
+
+                    // 相鄰方塊剔除：如果該面的外側有另一個方塊，則跳過繪製
+                    let neighborOffset = { dx: 0, dy: 0, dz: 0 };
+                    switch (i) {
+                        case 0: // front (+z)
+                            neighborOffset.dz = blockSize;
+                            break;
+                        case 1: // back (-z)
+                            neighborOffset.dz = -blockSize;
+                            break;
+                        case 2: // right (+x)
+                            neighborOffset.dx = blockSize;
+                            break;
+                        case 3: // left (-x)
+                            neighborOffset.dx = -blockSize;
+                            break;
+                        case 4: // top (+y)
+                            neighborOffset.dy = blockSize;
+                            break;
+                        case 5: // bottom (-y)
+                            neighborOffset.dy = -blockSize;
+                            break;
+                    }
+                    const neighborKey = `${cube.x + neighborOffset.dx},${cube.y + neighborOffset.dy},${cube.z + neighborOffset.dz}`;
+
+                    const t1_v0_3D = transformedVertices[face.tris[0][0]];
+                    const centerZ = transformedVertices[face.referenceIdx][2];
+
+                    // --- 背面剔除 (Back-face Culling) ---
+                    const p0_proj = projectedVertices[face.tris[0][0]];
+                    const p1_proj = projectedVertices[face.tris[0][1]];
+                    const p2_proj = projectedVertices[face.tris[0][2]];
+
+                    if (!p0_proj || !p1_proj || !p2_proj || isNaN(p0_proj[0]) || isNaN(p1_proj[0]) || isNaN(p2_proj[0])) {
+                        continue;
+                    }
+                    const winding = (p1_proj[0] - p0_proj[0]) * (p2_proj[1] - p0_proj[1]) -
+                        (p1_proj[1] - p0_proj[1]) * (p2_proj[0] - p0_proj[0]);
+
+                    if (winding > 0) {
+                        continue; // 背面剔除
+                    }
+
+                    if (occupiedPositions.has(neighborKey)) {
+                        continue;
+                    }
+
+                    const quadIndices = [...new Set(face.tris.flat())];
+                    const quadPoints2D = quadIndices.map(idx => projectedVertices[idx]);
+
+                    projectedFaces.push({
+                        quadPoints2D: quadPoints2D,
+                        centerZ: centerZ,
+                        tris: face.tris,
+                        uvs: face.uvs,
+                        transformedVertices: transformedVertices,
+                        faceIndex: i
+                    });
+                }
+
+                // 根據 Z 深度從遠到近排序 (畫家算法)
+                projectedFaces.sort((a, b) => b.centerZ - a.centerZ);
+
+                // --- 繪製每個面 (使用 ctx.transform 和 clip) ---
+                for (const faceData of projectedFaces) {
+                    faceData.tris.forEach((tri, triIndex) => {
+                        ctx.save();
+
+                        // 選擇對應方塊 id 的 atlas，並使用該圖像的尺寸計算 UV
+                        const atlas = (textureAtlases && textureAtlases[cube.id]) ? textureAtlases[cube.id] : (textureAtlases[0] || null);
+                        if (!atlas) {
+                            ctx.restore();
+                            return;
+                        }
+                        // 使用 faceData.uvs (已包含 V 偏移)
+                        const srcTri = faceData.uvs[triIndex].map(([u, v]) => {
+                            const vv = textureVFlip ? (1 - v) : v;
+                            return [u * atlas.width, vv * atlas.height];
+                        });
+
+                        // 原始投影三角形（dstTriRaw），接著做微幅徑向擴張以避免三角形間的細縫
+                        const dstTriRaw = tri.map(idx => faceData.transformedVertices ? projectTo2D(faceData.transformedVertices[idx]) : projectedVertices[idx]);
+                        if (dstTriRaw.some(p => !p || isNaN(p[0]))) {
+                            ctx.restore();
+                            return;
+                        }
+
+                        // 計算重心並沿徑向略微放大（像素級別）以產生重疊，修補浮點/採樣造成的縫隙
+                        const eps = 1; // 可調整：越大重疊越明顯
+                        const cx = (dstTriRaw[0][0] + dstTriRaw[1][0] + dstTriRaw[2][0]) / 3;
+                        const cy = (dstTriRaw[0][1] + dstTriRaw[1][1] + dstTriRaw[2][1]) / 3;
+                        const dstTri = dstTriRaw.map(p => {
+                            const vx = p[0] - cx;
+                            const vy = p[1] - cy;
+                            const dist = Math.hypot(vx, vy);
+                            if (dist === 0) return p;
+                            const factor = (dist + eps) / dist;
+                            return [cx + vx * factor, cy + vy * factor, p[2]];
+                        });
+
+                        // skip extremely small triangles to save work
+                        const ax = dstTri[0][0], ay = dstTri[0][1];
+                        const bx = dstTri[1][0], by = dstTri[1][1];
+                        const cx2 = dstTri[2][0], cy2 = dstTri[2][1];
+                        const triArea = Math.abs((bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay)) * 0.5;
+                        if (triArea < 1) { // threshold in screen pixels
+                            ctx.restore();
+                            return;
+                        }
+
+                        const transformMatrix = calculateAffineTransform(srcTri, dstTri);
+                        if (!transformMatrix) {
+                            ctx.restore();
+                            return;
+                        }
+
+                        ctx.beginPath();
+                        ctx.moveTo(dstTri[0][0], dstTri[0][1]);
+                        ctx.lineTo(dstTri[1][0], dstTri[1][1]);
+                        ctx.lineTo(dstTri[2][0], dstTri[2][1]);
+                        ctx.closePath();
+                        ctx.clip();
+
+                        const [a, b, c, d, e, f] = transformMatrix;
+                        ctx.transform(a, b, c, d, e, f);
+
+                        ctx.drawImage(atlas, 0, 0, atlas.width, atlas.height);
+
+                        // Apply simple lighting by drawing a semi-transparent black overlay
+                        // overlay alpha = 1 - lightIntensity where lightIntensity = ambient + dir * max(0,dot)
+                        try {
+                            const fn = faceNormals[faceData.faceIndex] || [0, 0, 1];
+                            const dot = Math.max(0, fn[0] * dirLightVec[0] + fn[1] * dirLightVec[1] + fn[2] * dirLightVec[2]);
+                            const lightIntensity = Math.min(1, ambientLight + dirLightIntensity * dot);
+                            const overlayAlpha = Math.max(0, 1 - lightIntensity);
+                            if (overlayAlpha > 0.001) {
+                                ctx.fillStyle = `rgba(0,0,0,${overlayAlpha})`;
+                                // draw rect in texture space (transformed); clip ensures only triangle is filled
+                                ctx.fillRect(0, 0, atlas.width, atlas.height);
+                            }
+
+                            // 局部環境遮蔽（AO）：基於三角形三個頂點周圍方塊判斷
+                            const ao0 = getVertexAO(cube, tri[0]);
+                            const ao1 = getVertexAO(cube, tri[1]);
+                            const ao2 = getVertexAO(cube, tri[2]);
+                            const avgAO = (ao0 + ao1 + ao2) / 3;
+                            const aoAlpha = Math.min(1, avgAO * AO_STRENGTH);
+                            if (aoAlpha > 0.001) {
+                                ctx.fillStyle = `rgba(0,0,0,${aoAlpha})`;
+                                ctx.fillRect(0, 0, atlas.width, atlas.height);
+                            }
+                        } catch (err) {
+                            // safety: if lighting/AO fails, ignore and continue
+                        }
+
+                        ctx.restore();
+                    });
+                    // 可選：顯示面邊界（除錯）
+                    if (debugShowEdges) {
+                        ctx.save();
+                        if (faceData.quadPoints2D.every(p => !isNaN(p[0]))) {
+                            ctx.strokeStyle = 'rgba(255,0,0,0.8)';
+                            ctx.lineWidth = 1;
+                            ctx.beginPath();
+                            ctx.moveTo(faceData.quadPoints2D[0][0], faceData.quadPoints2D[0][1]);
+                            for (let j = 1; j < faceData.quadPoints2D.length; j++) {
+                                ctx.lineTo(faceData.quadPoints2D[j][0], faceData.quadPoints2D[j][1]);
+                            }
+                            ctx.closePath();
+                            ctx.stroke();
+                        }
+                        ctx.restore();
+                    }
+                }
+            }
+
+            /**
+             * 更新攝影機狀態 (WASD + Space/Shift)
+             */
+            function updateCameraState() {
+                const sinY = Math.sin(rotationY);
+                const cosY = Math.cos(rotationY);
+                const sinX = Math.sin(rotationX);
+                const cosX = Math.cos(rotationX);
+
+                const forward = [-sinY * cosX, sinX, -cosY * cosX];
+                const right = [cosY, 0, -sinY];
+
+                if (keysPressed['w']) {
+                    cameraX += forward[0] * moveSpeed;
+                    cameraY += forward[1] * moveSpeed;
+                    cameraZ += forward[2] * moveSpeed;
+                }
+                if (keysPressed['s']) {
+                    cameraX -= forward[0] * moveSpeed;
+                    cameraY -= forward[1] * moveSpeed;
+                    cameraZ -= forward[2] * moveSpeed;
+                }
+                if (keysPressed['a']) {
+                    cameraX -= right[0] * strafeSpeed;
+                    cameraZ -= right[2] * strafeSpeed;
+                }
+                if (keysPressed['d']) {
+                    cameraX += right[0] * strafeSpeed;
+                    cameraZ += right[2] * strafeSpeed;
+                }
+                // 垂直移動 (Y 軸)
+                if (keysPressed[' ']) { // 空白鍵
+                    cameraY += verticalSpeed; // Y 軸負方向是向下
+                }
+                if (keysPressed['shift']) { // Shift 鍵
+                    cameraY -= verticalSpeed; // Y 軸正方向是向上
+                }
+            }
+
+            // ======= 撞射/拾取工具 =======
+            function normalize(v) {
+                const len = Math.hypot(v[0], v[1], v[2]);
+                return len === 0 ? [0, 0, 0] : [v[0] / len, v[1] / len, v[2] / len];
+            }
+
+            // 4x4 矩陣求逆（通用）
+            function inverseMatrix4(m) {
+                const inv = new Array(16);
+                inv[0] = m[5] * m[10] * m[15] -
+                    m[5] * m[11] * m[14] -
+                    m[9] * m[6] * m[15] +
+                    m[9] * m[7] * m[14] +
+                    m[13] * m[6] * m[11] -
+                    m[13] * m[7] * m[10];
+
+                inv[4] = -m[4] * m[10] * m[15] +
+                    m[4] * m[11] * m[14] +
+                    m[8] * m[6] * m[15] -
+                    m[8] * m[7] * m[14] -
+                    m[12] * m[6] * m[11] +
+                    m[12] * m[7] * m[10];
+
+                inv[8] = m[4] * m[9] * m[15] -
+                    m[4] * m[11] * m[13] -
+                    m[8] * m[5] * m[15] +
+                    m[8] * m[7] * m[13] +
+                    m[12] * m[5] * m[11] -
+                    m[12] * m[7] * m[9];
+
+                inv[12] = -m[4] * m[9] * m[14] +
+                    m[4] * m[10] * m[13] +
+                    m[8] * m[5] * m[14] -
+                    m[8] * m[6] * m[13] -
+                    m[12] * m[5] * m[10] +
+                    m[12] * m[6] * m[9];
+
+                inv[1] = -m[1] * m[10] * m[15] +
+                    m[1] * m[11] * m[14] +
+                    m[9] * m[2] * m[15] -
+                    m[9] * m[3] * m[14] -
+                    m[13] * m[2] * m[11] +
+                    m[13] * m[3] * m[10];
+
+                inv[5] = m[0] * m[10] * m[15] -
+                    m[0] * m[11] * m[14] -
+                    m[8] * m[2] * m[15] +
+                    m[8] * m[3] * m[14] +
+                    m[12] * m[2] * m[11] -
+                    m[12] * m[3] * m[10];
+
+                inv[9] = -m[0] * m[9] * m[15] +
+                    m[0] * m[11] * m[13] +
+                    m[8] * m[1] * m[15] -
+                    m[8] * m[3] * m[13] -
+                    m[12] * m[1] * m[11] +
+                    m[12] * m[3] * m[9];
+
+                inv[13] = m[0] * m[9] * m[14] -
+                    m[0] * m[10] * m[13] -
+                    m[8] * m[1] * m[14] +
+                    m[8] * m[2] * m[13] +
+                    m[12] * m[1] * m[10] -
+                    m[12] * m[2] * m[9];
+
+                inv[2] = m[1] * m[6] * m[15] -
+                    m[1] * m[7] * m[14] -
+                    m[5] * m[2] * m[15] +
+                    m[5] * m[3] * m[14] +
+                    m[13] * m[2] * m[7] -
+                    m[13] * m[3] * m[6];
+
+                inv[6] = -m[0] * m[6] * m[15] +
+                    m[0] * m[7] * m[14] +
+                    m[4] * m[2] * m[15] -
+                    m[4] * m[3] * m[14] -
+                    m[12] * m[2] * m[7] +
+                    m[12] * m[3] * m[6];
+
+                inv[10] = m[0] * m[5] * m[15] -
+                    m[0] * m[7] * m[13] -
+                    m[4] * m[1] * m[15] +
+                    m[4] * m[3] * m[13] +
+                    m[12] * m[1] * m[7] -
+                    m[12] * m[3] * m[5];
+
+                inv[14] = -m[0] * m[5] * m[14] +
+                    m[0] * m[6] * m[13] +
+                    m[4] * m[1] * m[14] -
+                    m[4] * m[2] * m[13] -
+                    m[12] * m[1] * m[6] +
+                    m[12] * m[2] * m[5];
+
+                inv[3] = -m[1] * m[6] * m[11] +
+                    m[1] * m[7] * m[10] +
+                    m[5] * m[2] * m[11] -
+                    m[5] * m[3] * m[10] -
+                    m[9] * m[2] * m[7] +
+                    m[9] * m[3] * m[6];
+
+                inv[7] = m[0] * m[6] * m[11] -
+                    m[0] * m[7] * m[10] -
+                    m[4] * m[2] * m[11] +
+                    m[4] * m[3] * m[10] +
+                    m[8] * m[2] * m[7] -
+                    m[8] * m[3] * m[6];
+
+                inv[11] = -m[0] * m[5] * m[11] +
+                    m[0] * m[7] * m[9] +
+                    m[4] * m[1] * m[11] -
+                    m[4] * m[3] * m[9] -
+                    m[8] * m[1] * m[7] +
+                    m[8] * m[3] * m[5];
+
+                inv[15] = m[0] * m[5] * m[10] -
+                    m[0] * m[6] * m[9] -
+                    m[4] * m[1] * m[10] +
+                    m[4] * m[2] * m[9] +
+                    m[8] * m[1] * m[6] -
+                    m[8] * m[2] * m[5];
+
+                let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+                if (det === 0) return null;
+                det = 1.0 / det;
+                for (let i = 0; i < 16; i++) inv[i] = inv[i] * det;
+                return inv;
+            }
+
+            // Ray-AABB intersection in camera space. Returns t (distance along ray) or null
+            function rayAABBIntersect(rayOrigin, rayDir, aabbMin, aabbMax) {
+                let tmin = -Infinity;
+                let tmax = Infinity;
+                for (let i = 0; i < 3; i++) {
+                    const origin = rayOrigin[i];
+                    const dir = rayDir[i];
+                    const min = aabbMin[i];
+                    const max = aabbMax[i];
+                    if (Math.abs(dir) < 1e-6) {
+                        if (origin < min || origin > max) return null;
+                    } else {
+                        const t1 = (min - origin) / dir;
+                        const t2 = (max - origin) / dir;
+                        const ta = Math.min(t1, t2);
+                        const tb = Math.max(t1, t2);
+                        if (ta > tmin) tmin = ta;
+                        if (tb < tmax) tmax = tb;
+                        if (tmin > tmax) return null;
+                    }
+                }
+                if (tmax < 0) return null;
+                return tmin >= 0 ? tmin : tmax;
+            }
+
+            // 以滑鼠座標拾取最近方塊（回傳 {cube, t} 或 null）
+            function pickCubeAt(mouseX, mouseY) {
+                if (!currentMView) return null;
+                // 建立從螢幕座標的相機空間射線
+                const sx = mouseX;
+                const sy = mouseY;
+                const d = projectionDist;
+                const x_cam = sx - W / 2;
+                const y_cam = -(sy - H / 2);
+                const z_cam = -d; // point on camera-space plane
+
+                // 將射線轉回世界座標： worldOrigin = inverse(view) * (0,0,0,1)
+                const invView = inverseMatrix4(currentMView);
+                if (!invView) return null;
+                const worldOrigin = multiplyMatrixVector(invView, [0, 0, 0, 1]);
+                const worldPoint = multiplyMatrixVector(invView, [x_cam, y_cam, z_cam, 1]);
+                const rayDirWorld = normalize([worldPoint[0] - worldOrigin[0], worldPoint[1] - worldOrigin[1], worldPoint[2] - worldOrigin[2]]);
+
+                let nearest = null;
+                for (const cube of cubes) {
+                    if (!cube) continue;
+                    // world-space AABB
+                    const half = size * cube.scale; // size 與 cubeVerticesTemplate 一致
+                    const aabbMin = [cube.x - half, cube.y - half, cube.z - half];
+                    const aabbMax = [cube.x + half, cube.y + half, cube.z + half];
+                    const t = rayAABBIntersect(worldOrigin, rayDirWorld, aabbMin, aabbMax);
+                    if (t !== null) {
+                        const ix = worldOrigin[0] + rayDirWorld[0] * t;
+                        const iy = worldOrigin[1] + rayDirWorld[1] * t;
+                        const iz = worldOrigin[2] + rayDirWorld[2] * t;
+                        if (!nearest || t < nearest.t) {
+                            // 判斷碰到的面（根據交點是否靠近某一個 aabb 面）
+                            const eps = 1e-3;
+                            let faceNormal = [0, 0, 0];
+                            if (Math.abs(ix - aabbMin[0]) < eps) faceNormal = [-1, 0, 0];
+                            else if (Math.abs(ix - aabbMax[0]) < eps) faceNormal = [1, 0, 0];
+                            else if (Math.abs(iy - aabbMin[1]) < eps) faceNormal = [0, -1, 0];
+                            else if (Math.abs(iy - aabbMax[1]) < eps) faceNormal = [0, 1, 0];
+                            else if (Math.abs(iz - aabbMin[2]) < eps) faceNormal = [0, 0, -1];
+                            else if (Math.abs(iz - aabbMax[2]) < eps) faceNormal = [0, 0, 1];
+
+                            nearest = { cube, t, point: [ix, iy, iz], faceNormal };
+                        }
+                    }
+                }
+                return nearest;
+            }
+
+
+            // 繪圖主循環
+            function draw() {
+                // 1. 更新攝影機位置
+                updateCameraState();
+
+                // 2. 清除畫布 (使用背景色)
+                ctx.fillStyle = '#87CEEB';
+                ctx.fillRect(0, 0, W, H);
+
+                if (!imageLoaded) {
+                    ctx.fillStyle = '#333';
+                    ctx.font = '20px Inter';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('載入紋理中...', W / 2, H / 2);
+                    requestAnimationFrame(draw);
+                    return;
+                }
+
+                // --- (A) 建立視圖矩陣 (View Matrix) ---
+                const Rx = getRotationXMatrix(-rotationX);
+                const Ry = getRotationYMatrix(-rotationY);
+                const M_camera_rotation = multiplyMatrix4(Rx, Ry);
+                const T_camera = getTranslationMatrix(-cameraX, -cameraY, -cameraZ);
+                const M_view = multiplyMatrix4(M_camera_rotation, T_camera);
+                // 暫存以供滑鼠拾取使用
+                currentMView = M_view;
+
+                // 如果正在 pointer lock，使用畫面中央作為拾取射線來源並更新懸停
+                if (isPointerLocked) {
+                    const centerPick = pickCubeAt(W / 2, H / 2);
+                    hoveredCubeKey = centerPick ? `${centerPick.cube.x},${centerPick.cube.y},${centerPick.cube.z}` : null;
+                }
+
+                // --- (B) 確保周圍 chunk 被載入 ---
+                ensureChunksAroundCamera();
+
+                // --- (B) 繪製每個立方體 ---
+                // 先依 view-space 深度排序（遠 -> 近），以避免放置/刪除後 z-index 錯亂
+                const cubesWithDepth = [];
+                for (let i = 0; i < cubes.length; i++) {
+                    const c = cubes[i];
+                    if (!c) continue;
+                    // 只繪製目前已載入 chunk 的方塊（避免放置在視野外或未載入 chunk 的方塊仍被渲染）
+                    const ccx = worldToChunkCoord(c.x);
+                    const ccz = worldToChunkCoord(c.z);
+                    if (!loadedChunks.has(chunkKey(ccx, ccz))) continue;
+                    const v = multiplyMatrixVector(M_view, [c.x, c.y, c.z, 1]);
+                    cubesWithDepth.push({ cube: c, depth: v[2] });
+                }
+                cubesWithDepth.sort((a, b) => a.depth - b.depth); // smaller (more negative) depth -> farther -> draw first
+                for (const item of cubesWithDepth) {
+                    drawSingleCube(item.cube, M_view);
+                }
+
+                // 繪製懸停框（如果有）
+                if (hoveredCubeKey) {
+                    const c = cubes.find(cc => cc && `${cc.x},${cc.y},${cc.z}` === hoveredCubeKey);
+                    if (c) {
+                        // 使用投影頂點繪製立體標記（半透明面 + 線框）
+                        const M_translate = getTranslationMatrix(c.x, c.y, c.z);
+                        const M_scale = getScaleMatrix(c.scale, c.scale, c.scale);
+                        const M_model = multiplyMatrix4(M_translate, M_scale);
+                        const M_final = multiplyMatrix4(M_view, M_model);
+                        const transformed = cubeVerticesTemplate.map(v => multiplyMatrixVector(M_final, v));
+
+                        // 投影到 2D
+                        const proj = transformed.map(v => projectTo2D([v[0], v[1], v[2]]));
+                        if (proj.some(p => isNaN(p[0]) || isNaN(p[1]))) {
+                            // 無法投影（在相機後面），跳過
+                        } else {
+                            // 計算畫面中心，用來稍微放大投影以顯示標記邊緣
+                            const cx = proj.reduce((s, p) => s + p[0], 0) / proj.length;
+                            const cy = proj.reduce((s, p) => s + p[1], 0) / proj.length;
+                            const expand = 1.06; // 放大係數
+                            const adj = proj.map(p => [cx + (p[0] - cx) * expand, cy + (p[1] - cy) * expand]);
+
+                            // 以面深度排序，先畫遠面再畫近面（讓半透明看起來正確）
+                            const faceList = cubeTriangulatedFaces.map(face => {
+                                const quadIdx = [...new Set(face.tris.flat())];
+                                const quad2D = quadIdx.map(i => adj[i]);
+                                const centerZ = transformed[face.referenceIdx][2];
+                                return { quad2D, centerZ };
+                            });
+                            faceList.sort((a, b) => b.centerZ - a.centerZ);
+
+                            ctx.save();
+                            // 半透明面填充（淡黃色）
+                            ctx.fillStyle = 'rgba(255,255,0,0.08)';
+                            for (const f of faceList) {
+                                if (f.quad2D.some(p => isNaN(p[0]))) continue;
+                                ctx.beginPath();
+                                ctx.moveTo(f.quad2D[0][0], f.quad2D[0][1]);
+                                for (let i = 1; i < f.quad2D.length; i++) ctx.lineTo(f.quad2D[i][0], f.quad2D[i][1]);
+                                ctx.closePath();
+                                ctx.fill();
+                            }
+
+                            // 線框
+                            ctx.strokeStyle = 'rgba(255,255,0,0.95)';
+                            ctx.lineWidth = 2;
+                            const edges = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+                            for (const [a, b] of edges) {
+                                const p0 = adj[a];
+                                const p1 = adj[b];
+                                if (!p0 || !p1) continue;
+                                ctx.beginPath();
+                                ctx.moveTo(p0[0], p0[1]);
+                                ctx.lineTo(p1[0], p1[1]);
+                                ctx.stroke();
+                            }
+
+                            ctx.restore();
+                        }
+                    }
+                }
+
+                // 畫準心（畫面中央）
+                ctx.save();
+                const crossSize = 10;
+                ctx.strokeStyle = isPointerLocked ? 'rgba(255,255,255,0.95)' : 'rgba(0,0,0,0.6)';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(W / 2 - crossSize, H / 2);
+                ctx.lineTo(W / 2 + crossSize, H / 2);
+                ctx.moveTo(W / 2, H / 2 - crossSize);
+                ctx.lineTo(W / 2, H / 2 + crossSize);
+                ctx.stroke();
+                ctx.restore();
+
+                requestAnimationFrame(draw);
+            }
+
+
+            // ===========================================
+            // 4. 互動控制
+            // ===========================================
+            canvas.addEventListener('keydown', (e) => {
+                keysPressed[e.key.toLowerCase()] = true;
+                // 防止空白鍵滾動頁面
+                if (e.key === ' ') {
+                    e.preventDefault();
+                }
+                // 快捷鍵：按 G 增加外圈；按 R 增加隨機 50 個方塊；按 C 清除；按 K 設定/更換種子
+                if (e.key.toLowerCase() === 'k') {
+                    const input = prompt('輸入整數種子（留空或取消以放棄）', String(worldSeed));
+                    if (input !== null && input !== '') {
+                        const ok = setWorldSeed(input);
+                        if (ok) console.log('worldSeed set to', worldSeed);
+                        else console.warn('Invalid seed, must be integer');
+                    }
+                }
+
+                if (e.key.toLowerCase() === 'g') {
+                    addOuterRing();
+                }
+                if (e.key.toLowerCase() === 'r') {
+                    addRandomCubes(50);
+                }
+                if (e.key.toLowerCase() === 'c') {
+                    // 小心：清除會移除所有方塊
+                    clearAllCubes();
+                }
+            });
+            canvas.addEventListener('keyup', (e) => {
+                keysPressed[e.key.toLowerCase()] = false;
+            });
+
+            document.addEventListener('mousemove', (e) => {
+                if (isPointerLocked) {
+                    // 使用 pointer lock 的 movementX/Y 來更新視角
+                    const deltaX = e.movementX || 0;
+                    const deltaY = e.movementY || 0;
+                    rotationY -= deltaX * ROTATION_SENSITIVITY * 1.0;
+                    rotationX -= deltaY * ROTATION_SENSITIVITY * 1.0;
+                    rotationX = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, rotationX));
+                } else {
+                    mouseX = e.clientX;
+                    mouseY = e.clientY;
+                    // 更新懸停（非阻塞）
+                    const pick = pickCubeAt(mouseX, mouseY);
+                    hoveredCubeKey = pick ? `${pick.cube.x},${pick.cube.y},${pick.cube.z}` : null;
+                    if (!isDragging) return;
+                    const deltaX = e.clientX - lastX;
+                    const deltaY = e.clientY - lastY;
+                    rotationY -= deltaX * ROTATION_SENSITIVITY;
+                    rotationX -= deltaY * ROTATION_SENSITIVITY;
+                    rotationX = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, rotationX));
+                    lastX = e.clientX;
+                    lastY = e.clientY;
+                }
+            });
+            document.addEventListener('mouseup', () => {
+                // 若非 pointer locked，mouseup 結束拖曳
+                if (!isPointerLocked) {
+                    isDragging = false;
+                }
+            });
+
+            // 禁用右鍵選單並用右鍵放置方塊（當鎖定時使用畫面中央作為射線來源）
+            canvas.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                const px = isPointerLocked ? W / 2 : e.clientX;
+                const py = isPointerLocked ? H / 2 : e.clientY;
+                // 手動觸發放置動作：使用碰撞得到的面法向量來放置在正確相鄰格位
+                const pick = pickCubeAt(px, py);
+                if (pick) {
+                    const c = pick.cube;
+                    const n = pick.faceNormal || [0, 0, 0];
+                    const nx = c.x + n[0] * blockSize;
+                    const ny = c.y + n[1] * blockSize;
+                    const nz = c.z + n[2] * blockSize;
+                    addCubeAt(nx, ny, nz);
+                }
+            });
+
+            // 左鍵刪除、右鍵放置，或進入 pointer lock（點擊非方塊區域）
+            canvas.addEventListener('mousedown', (e) => {
+                if (e.button === 0) { // left
+                    const px = isPointerLocked ? W / 2 : e.clientX;
+                    const py = isPointerLocked ? H / 2 : e.clientY;
+                    const pick = pickCubeAt(px, py);
+                    if (pick) {
+                        const c = pick.cube;
+                        const key = `${c.x},${c.y},${c.z}`;
+                        const idx = cubes.indexOf(c);
+                        if (idx >= 0) cubes.splice(idx, 1);
+                        occupiedPositions.delete(key);
+                        hoveredCubeKey = null;
+                        return; // don't enter pointer lock when clicking to remove
+                    }
+
+                    // 沒有點到方塊 -> 請求 Pointer Lock 以鎖定滑鼠進行環視
+                    if (!isPointerLocked && canvas.requestPointerLock) {
+                        canvas.requestPointerLock();
+                    }
+                } else if (e.button === 2) { // right click
+                    // 在 pointer lock 模式下，某些瀏覽器/情況下不會觸發 contextmenu
+                    // 因此在 mousedown 中也處理放置邏輯，確保可放置方塊
+                    const px = isPointerLocked ? W / 2 : e.clientX;
+                    const py = isPointerLocked ? H / 2 : e.clientY;
+                    const pick = pickCubeAt(px, py);
+                    if (pick) {
+                        const c = pick.cube;
+                        const n = pick.faceNormal || [0, 0, 0];
+                        const nx = c.x + n[0] * blockSize;
+                        const ny = c.y + n[1] * blockSize;
+                        const nz = c.z + n[2] * blockSize;
+                        // use addCubeAt to ensure occupiedPositions and chunkToCubes are updated
+                        addCubeAt(nx, ny, nz);
+                        // prevent also focusing/locking when placing
+                        e.preventDefault();
+                        return;
+                    }
+                }
+                canvas.focus();
+            });
+
+            // 初始繪製
+            draw();
+        })();
+    </script>
+</body>
+
+</html>
